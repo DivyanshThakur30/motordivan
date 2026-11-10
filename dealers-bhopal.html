@@ -563,6 +563,8 @@ a.city-item.current{color:var(--red);cursor:default}
 .lf input{width:100%;border:1.5px solid var(--gray-l);border-radius:10px;padding:12px 14px;font-size:.92rem;font-family:inherit;background:var(--chalk);transition:var(--trans)}
 .lf input:focus{outline:none;border-color:var(--red);background:#fff;box-shadow:0 0 0 3px rgba(230,57,70,.12)}
 .lf input[aria-invalid="true"]{border-color:var(--red-d)}
+.lf[hidden]{display:none}
+.lf input[readonly]{background:var(--gray-l,#eceef1);cursor:default;font-weight:600;color:inherit}
 .lf-phone{display:flex;align-items:stretch}
 .lf-phone span{display:flex;align-items:center;padding:0 12px;background:var(--gray-l);border:1.5px solid var(--gray-l);border-right:0;border-radius:10px 0 0 10px;font-weight:700;font-size:.88rem}
 .lf-phone input{border-radius:0 10px 10px 0}
@@ -997,6 +999,8 @@ a.city-item.current{color:var(--red);cursor:default}
       <p class="lead-sub">Share your details and a dealer will contact you about the car you like.</p>
       <form id="leadForm" novalidate onsubmit="return submitLead(event)">
         <div class="lead-fields">
+          <div class="lf" id="leadTargetWrap" hidden><label for="leadTarget" id="leadTargetLabel">Car</label><input id="leadTarget" name="target" type="text" readonly tabindex="-1" aria-readonly="true"></div>
+          <div class="lf" id="leadDealerWrap" hidden><label for="leadDealer">Dealer</label><input id="leadDealer" name="dealer" type="text" readonly tabindex="-1" aria-readonly="true"></div>
           <div class="lf"><label for="leadName">Full name</label>
             <input id="leadName" name="name" type="text" autocomplete="name" placeholder="Your name" maxlength="60" required>
             <small class="lf-err" id="err-name"></small></div>
@@ -1157,7 +1161,7 @@ document.getElementById('navOverlay').addEventListener('click', toggleNav);
    Paste the URL that should receive the enquiries (Formspree, Google Apps Script, your own API …).
    The form sends JSON: { name, phone, city, page, submittedAt }
    ════════════════════════════════════════════════════════════════ */
-const LEAD_ENDPOINT = '';
+const LEAD_ENDPOINT = 'https://script.google.com/macros/s/AKfycbzrmtJmS16_llyqsXp_Gi9aOkTOgWyVzSsEhd8kkPUKSzvvyioEqeDzz9X5t9l1AU_W/exec';
 
 function setErr(field, msg) {
   $('err-' + field).textContent = msg || '';
@@ -1177,6 +1181,25 @@ function validateLead(name, phone, city) {
   if (city.length < 2) e.city = 'Please enter your city';
   return e;
 }
+/* What this page's enquiry is about: shown (read-only) in the form and saved in the sheet's car id / dealer columns. */
+function getLeadTarget() { return null; }
+function initLeadTarget() {
+  const t = getLeadTarget(); if (!t) return;
+  $('leadTargetLabel').textContent = t.label; $('leadTarget').value = t.name || ''; $('leadTargetWrap').hidden = false;
+  if (t.label === 'Car' && t.dealer) { $('leadDealer').value = t.dealer; $('leadDealerWrap').hidden = false; }   // car pages: show Dealer
+}
+let pendingRef = null, pendingCode = null;       // reused on retry so a double-send is saved only once
+function newRef() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+async function postLead(params) {
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 25000);
+  try {
+    const res = await fetch(LEAD_ENDPOINT, { method: 'POST', body: params, signal: ctrl.signal });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    if (!data || !(data.ok === true || data.result === 'success')) throw new Error((data && data.error) || 'not saved');   // new script says ok:true, the older script says result:'success'
+    return data;
+  } finally { clearTimeout(timer); }
+}
 async function submitLead(ev) {
   ev.preventDefault();
   const f = ev.target, status = $('leadStatus'), btn = $('leadSubmit');
@@ -1186,21 +1209,28 @@ async function submitLead(ev) {
   const errs = validateLead(name, phone, city);
   ['name', 'phone', 'city'].forEach(k => setErr(k, errs[k]));
   if (Object.keys(errs).length) { const first = ['name', 'phone', 'city'].find(k => errs[k]); $({ name: 'leadName', phone: 'leadPhone', city: 'leadCity' }[first]).focus(); return false; }
-  if (!LEAD_ENDPOINT) { status.textContent = 'This form is not connected yet. Please try again later.'; status.className = 'lead-status err'; console.warn('Set LEAD_ENDPOINT in the page script to receive enquiries.'); return false; }
+  const showErr = (why) => { status.textContent = 'Sorry, an error occurred. Please submit again.' + (/[?&]debug/.test(location.search) && why ? ' [' + (why.message || why) + ']' : ''); status.className = 'lead-status err'; btn.disabled = false; btn.textContent = 'Request a Call Back'; };
+  if (!LEAD_ENDPOINT) { showErr(); return false; }
   btn.disabled = true; btn.textContent = 'Sending…';
   try {
-    const res = await fetch(LEAD_ENDPOINT, {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify({ name, phone: '+91' + phone, city, page: location.href, dealer: (typeof DEALER_NAME !== 'undefined' ? DEALER_NAME : undefined), submittedAt: new Date().toISOString() })
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
+    pendingRef = pendingRef || newRef();
+    const tg = getLeadTarget() || {};
+    const params = new URLSearchParams();
+    params.append('name', name); params.append('phone', phone); params.append('city', city);
+    params.append('car id', tg.carId || ''); params.append('dealer', tg.dealer || '');
+    ['car_id', 'carId', 'Car ID', 'carid'].forEach(k => params.append(k, tg.carId || ''));   // same car id under other common column names
+    params.append('page', location.href); params.append('submittedAt', new Date().toISOString()); params.append('ref', pendingRef);
+    await postLead(params);                 // throws unless the sheet confirmed the row was saved
+    pendingRef = null; pendingCode = null;
     $('leadCard').innerHTML = '<div class="lead-thanks" role="status"><div class="lt-ic">✅</div><h3>Thank you, ' + esc(name.split(' ')[0]) + '!</h3><p>We have received your details. A dealer will call you on +91 ' + esc(phone) + ' shortly.</p></div>';
   } catch (err) {
-    status.textContent = 'Sorry, we could not send your details. Please check your connection and try again.'; status.className = 'lead-status err';
-    btn.disabled = false; btn.textContent = 'Request a Call Back';
+    console.warn('Lead not saved:', err);
+    showErr(err);
   }
   return false;
 }
+initLeadTarget();
+$('leadForm').addEventListener('input', () => { pendingRef = null; pendingCode = null; });
 ['leadName', 'leadPhone', 'leadCity'].forEach(id => $(id).addEventListener('input', () => setErr({ leadName: 'name', leadPhone: 'phone', leadCity: 'city' }[id], '')));
 $('leadCityList').innerHTML = CITIES.map(c => '<option value="' + esc(c.name) + '">').join('');
 

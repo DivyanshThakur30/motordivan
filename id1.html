@@ -504,6 +504,8 @@ a.city-item.current{color:var(--red);cursor:default}
 .lf input{width:100%;border:1.5px solid var(--gray-l);border-radius:10px;padding:12px 14px;font-size:.92rem;font-family:inherit;background:var(--chalk);transition:var(--trans)}
 .lf input:focus{outline:none;border-color:var(--red);background:#fff;box-shadow:0 0 0 3px rgba(230,57,70,.12)}
 .lf input[aria-invalid="true"]{border-color:var(--red-d)}
+.lf[hidden]{display:none}
+.lf input[readonly]{background:var(--gray-l,#eceef1);cursor:default;font-weight:600;color:inherit}
 .lf-phone{display:flex;align-items:stretch}
 .lf-phone span{display:flex;align-items:center;padding:0 12px;background:var(--gray-l);border:1.5px solid var(--gray-l);border-right:0;border-radius:10px 0 0 10px;font-weight:700;font-size:.88rem}
 .lf-phone input{border-radius:0 10px 10px 0}
@@ -1031,6 +1033,8 @@ a.city-item.current{color:var(--red);cursor:default}
       </ul>
       <form id="leadForm" novalidate onsubmit="return submitLead(event)" method="post" name="Customer-Data">
         <div class="lead-fields">
+          <div class="lf" id="leadTargetWrap" hidden><label for="leadTarget" id="leadTargetLabel">Car</label><input id="leadTarget" name="target" type="text" readonly tabindex="-1" aria-readonly="true"></div>
+          <div class="lf" id="leadDealerWrap" hidden><label for="leadDealer">Dealer</label><input id="leadDealer" name="dealer" type="text" readonly tabindex="-1" aria-readonly="true"></div>
           <div class="lf"><label for="leadName">Full name</label>
             <input id="leadName" name="name" type="text" autocomplete="name" placeholder="Your name" maxlength="60" required>
             <small class="lf-err" id="err-name"></small></div>
@@ -1304,6 +1308,26 @@ $('cpCopy').addEventListener('click', () => {
     () => { const r = document.createRange(); r.selectNodeContents($('cpCode')); const s = getSelection(); s.removeAllRanges(); s.addRange(r); btn.textContent = 'Selected - press Copy'; }
   );
 });
+/* What this page's enquiry is about: shown (read-only) in the form and saved in the sheet's car id / dealer columns. */
+const CAR_DEALER = 'D.K. Automotive Dealer';   // dealer who owns this car (saved in the sheet's dealer column)
+function getLeadTarget() { return { label: 'Car', name: (document.querySelector('h1') || {}).textContent.trim(), carId: ((location.pathname.match(/id(\d+)(?:\.html)?\/?$/) || [])[1] || '1'), dealer: CAR_DEALER }; }
+function initLeadTarget() {
+  const t = getLeadTarget(); if (!t) return;
+  $('leadTargetLabel').textContent = t.label; $('leadTarget').value = t.name || ''; $('leadTargetWrap').hidden = false;
+  if (t.label === 'Car' && t.dealer) { $('leadDealer').value = t.dealer; $('leadDealerWrap').hidden = false; }   // car pages: show Dealer
+}
+let pendingRef = null, pendingCode = null;       // reused on retry so a double-send is saved only once
+function newRef() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+async function postLead(params) {
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 25000);
+  try {
+    const res = await fetch(LEAD_ENDPOINT, { method: 'POST', body: params, signal: ctrl.signal });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    if (!data || !(data.ok === true || data.result === 'success')) throw new Error((data && data.error) || 'not saved');   // new script says ok:true, the older script says result:'success'
+    return data;
+  } finally { clearTimeout(timer); }
+}
 async function submitLead(ev) {
   ev.preventDefault();
   const f = ev.target, status = $('leadStatus'), btn = $('leadSubmit');
@@ -1313,24 +1337,32 @@ async function submitLead(ev) {
   const errs = validateLead(name, phone, city);
   ['name', 'phone', 'city'].forEach(k => setErr(k, errs[k]));
   if (Object.keys(errs).length) { const first = ['name', 'phone', 'city'].find(k => errs[k]); $({ name: 'leadName', phone: 'leadPhone', city: 'leadCity' }[first]).focus(); return false; }
-  if (!LEAD_ENDPOINT) { status.textContent = 'thank you ! our team will get to you.'; status.className = 'lead-status err'; console.warn('Set LEAD_ENDPOINT in the page script to receive enquiries.'); return false; }
+  const showErr = (why) => { status.textContent = 'Sorry, an error occurred. Please submit again.' + (/[?&]debug/.test(location.search) && why ? ' [' + (why.message || why) + ']' : ''); status.className = 'lead-status err'; btn.disabled = false; btn.textContent = 'Get My Coupon Code'; };
+  if (!LEAD_ENDPOINT) { showErr(); return false; }
   btn.disabled = true; btn.textContent = 'Sending…';
   try {
-    const code = makeCoupon();
-    const body = new URLSearchParams();
-    body.append('name', name); body.append('phone', phone); body.append('city', city);
-    body.append('coupon code', code);                       // must match the sheet column name exactly
-    body.append('page', location.href); body.append('submittedAt', new Date().toISOString());
-    await fetch(LEAD_ENDPOINT, { method: 'POST', mode: 'no-cors', body: body });   // throws only on network failure
+    pendingCode = pendingCode || makeCoupon(); const code = pendingCode;
+    pendingRef = pendingRef || newRef();
+    const tg = getLeadTarget() || {};
+    const params = new URLSearchParams();
+    params.append('name', name); params.append('phone', phone); params.append('city', city);
+    params.append('car id', tg.carId || ''); params.append('dealer', tg.dealer || '');
+    ['car_id', 'carId', 'Car ID', 'carid'].forEach(k => params.append(k, tg.carId || ''));   // same car id under other common column names
+    params.append('coupon code', code);
+    params.append('page', location.href); params.append('submittedAt', new Date().toISOString()); params.append('ref', pendingRef);
+    await postLead(params);                 // throws unless the sheet confirmed the row was saved
+    pendingRef = null; pendingCode = null;
     $('leadCard').innerHTML = '<div class="lead-thanks" role="status"><div class="lt-ic">✅</div><h3>Thank you, ' + esc(name.split(' ')[0]) + '!</h3><p>We have received your details. A dealer will call you on +91 ' + esc(phone) + ' shortly.<br>Show your coupon to the car dealer at the time of buying the car for a discount, and get an InventoryDekho Premium Welcome Kit when you buy a car through InventoryDekho.<br>Your coupon: <strong>' + esc(code) + '</strong></p><button type="button" class="lt-btn" id="ltCoupon">View my coupon</button></div>';
     $('ltCoupon').addEventListener('click', () => showCoupon(code, true));
     showCoupon(code, false);
   } catch (err) {
-    status.textContent = 'Sorry, we could not send your details. Please check your connection and try again.'; status.className = 'lead-status err';
-    btn.disabled = false; btn.textContent = 'Get My Coupon Code';
+    console.warn('Lead not saved:', err);
+    showErr(err);
   }
   return false;
 }
+initLeadTarget();
+$('leadForm').addEventListener('input', () => { pendingRef = null; pendingCode = null; });
 
 /* ── Floating coupon widget ── */
 function fwOpen(open) {
